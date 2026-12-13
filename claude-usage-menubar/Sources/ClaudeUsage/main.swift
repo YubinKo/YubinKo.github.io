@@ -1,6 +1,6 @@
 // Claude Usage — macOS 메뉴 막대 앱 (의존성 없음)
 // ~/.claude/projects/**/*.jsonl (Claude Code 로그)을 읽어 토큰 사용량을 집계합니다.
-// 주간(7일)/월간(30일) 한도 대비 진행률 + 가동 중 세션 Top3 를 보여줍니다.
+// 5시간/주간/월간 한도 대비 진행률, 리셋 시각, 가동 중 세션 Top3 를 보여줍니다.
 import Cocoa
 
 struct Entry { let date: Date; let model: String; let tokens: Int; let session: String; let project: String }
@@ -65,6 +65,18 @@ func bar(_ p: Double, width: Int = 20) -> String {
 
 func pctColor(_ p: Double) -> NSColor { p >= 0.9 ? .systemRed : (p >= 0.7 ? .systemOrange : .systemGreen) }
 
+// "↻ 12/17(목) 14:00 · 4일 3시간 후"
+func resetText(_ d: Date?, now: Date) -> String {
+    guard let d = d else { return "↻ 다음 사용 시 시작" }
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "ko_KR")
+    f.dateFormat = "M/d(E) HH:mm"
+    let secs = max(0, Int(d.timeIntervalSince(now)))
+    let days = secs / 86400, hours = (secs % 86400) / 3600, mins = (secs % 3600) / 60
+    let remain = days > 0 ? "\(days)일 \(hours)시간 후" : (hours > 0 ? "\(hours)시간 \(mins)분 후" : "\(mins)분 후")
+    return "↻ \(f.string(from: d)) · \(remain)"
+}
+
 final class App: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
@@ -87,7 +99,7 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func editLimits() {
         let a = NSAlert()
         a.messageText = "사용 한도 설정"
-        a.informativeText = "백만(M) 토큰 단위. 주간=최근 7일, 월간=최근 30일."
+        a.informativeText = "백만(M) 토큰 단위. 주간=첫 사용부터 7일, 월간=달력 기준 한 달."
         let w = NSTextField(frame: NSRect(x: 0, y: 30, width: 220, height: 24))
         w.placeholderString = "주간 한도 (M)"; w.stringValue = "\(weeklyM)"
         let m = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
@@ -107,11 +119,27 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func refresh() {
         DispatchQueue.global(qos: .utility).async {
             let now = Date()
-            let entries = loadEntries(since: now.addingTimeInterval(-30 * 86400))
+            let cal = Calendar.current
+            let entries = loadEntries(since: now.addingTimeInterval(-32 * 86400))
             func sum(_ from: Date) -> Int { entries.filter { $0.date >= from }.reduce(0) { $0 + $1.tokens } }
-            let h5 = sum(now.addingTimeInterval(-5 * 3600))
-            let d7 = sum(now.addingTimeInterval(-7 * 86400))
-            let d30 = sum(now.addingTimeInterval(-30 * 86400))
+
+            // 리셋 주기(Claude 방식 근사): 첫 사용 시점부터 len 동안이 한 주기,
+            // 끝난 뒤 첫 사용부터 새 주기가 시작됩니다. 주기가 끝났으면 사용량 0.
+            let dates = entries.map { $0.date }.sorted()
+            func period(_ len: TimeInterval) -> (used: Int, reset: Date?) {
+                var start: Date? = nil
+                for d in dates {
+                    if let s = start, d < s.addingTimeInterval(len) { continue }
+                    start = d
+                }
+                guard let s = start, s.addingTimeInterval(len) > now else { return (0, nil) }
+                return (sum(s), s.addingTimeInterval(len))
+            }
+            let p5 = period(5 * 3600)
+            let pw = period(7 * 86400)
+            let month = cal.dateInterval(of: .month, for: now)
+            let h5 = p5.used, d7 = pw.used
+            let d30 = month.map { sum($0.start) } ?? 0
 
             // 가동 중 세션: 최근 30분 내 활동이 있는 세션. 최근 5시간 토큰 기준 Top3.
             let activeCut = now.addingTimeInterval(-30 * 60)
@@ -133,22 +161,27 @@ final class App: NSObject, NSApplicationDelegate {
 
                 let menu = NSMenu()
                 menu.autoenablesItems = false
-                func line(_ s: String, color: NSColor = .labelColor, mono: Bool = false) {
+                func line(_ s: String, color: NSColor = .labelColor, mono: Bool = false, faint: String = "") {
                     let i = NSMenuItem(title: s, action: nil, keyEquivalent: "")
-                    i.attributedTitle = NSAttributedString(string: s, attributes: [
+                    let at = NSMutableAttributedString(string: s, attributes: [
                         .font: mono ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.menuFont(ofSize: 13),
                         .foregroundColor: color])
+                    if !faint.isEmpty {
+                        at.append(NSAttributedString(string: "   " + faint, attributes: [
+                            .font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.tertiaryLabelColor]))
+                    }
+                    i.attributedTitle = at
                     menu.addItem(i)
                 }
-                func gauge(_ title: String, _ used: Int, _ limitM: Double, _ p: Double) {
-                    line("\(title)  \(fmt(used)) / \(fmt(Int(limitM * 1e6)))")
+                func gauge(_ title: String, _ used: Int, _ limitM: Double, _ p: Double, _ reset: Date?) {
+                    line("\(title)  \(fmt(used)) / \(fmt(Int(limitM * 1e6)))", faint: resetText(reset, now: now))
                     line("\(bar(p)) \(String(format: "%.1f%%", p * 100))", color: pctColor(p), mono: true)
                 }
-                gauge("주간 (7일)", d7, self.weeklyM, wp)
+                gauge("주간", d7, self.weeklyM, wp, pw.reset)
                 menu.addItem(.separator())
-                gauge("월간 (30일)", d30, self.monthlyM, mp)
+                gauge("월간", d30, self.monthlyM, mp, month?.end)
                 menu.addItem(.separator())
-                line("최근 5시간: \(fmt(h5)) 토큰", color: .secondaryLabelColor)
+                line("5시간 세션: \(fmt(h5)) 토큰", color: .secondaryLabelColor, faint: resetText(p5.reset, now: now))
 
                 menu.addItem(.separator())
                 line("가동 중 세션 Top 3 (최근 5시간)", color: .secondaryLabelColor)
