@@ -182,64 +182,116 @@ struct UsageRecord {
 }
 
 struct SessionMeta {
-    var title: String = ""
-    var cwd: String = ""
+    var customTitle = ""   // /rename 등으로 직접 붙인 제목
+    var aiTitle = ""       // Claude Code가 자동으로 붙인 제목
+    var promptTitle = ""   // 첫 요청 문장
+    var cwd = ""
+
+    var title: String {
+        if !customTitle.isEmpty { return customTitle }
+        if !aiTitle.isEmpty { return aiTitle }
+        return promptTitle
+    }
+
+    mutating func merge(_ o: SessionMeta) {
+        if customTitle.isEmpty { customTitle = o.customTitle }
+        if aiTitle.isEmpty { aiTitle = o.aiTitle }
+        if promptTitle.isEmpty { promptTitle = o.promptTitle }
+        if cwd.isEmpty { cwd = o.cwd }
+    }
 }
 
+/// 파일 하나를 읽은 결과. jsonl은 뒤에 덧붙기만 하므로 offset 이후만 이어서 읽습니다.
 struct FileScan {
-    let mtime: Date
-    let size: Int
-    let records: [UsageRecord]
-    let meta: [String: SessionMeta]
+    var offset: UInt64 = 0
+    var records: [UsageRecord] = []
+    var meta: [String: SessionMeta] = [:]
 }
 
-/// 사용자 메시지에서 작업 제목으로 쓸 첫 줄을 뽑음 (명령/시스템 태그, tool_result 제외).
-private func promptText(_ message: [String: Any]) -> String? {
+private func decodeEntities(_ s: String) -> String {
+    s.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+     .replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")
+     .replacingOccurrences(of: "&amp;", with: "&")
+}
+
+private func inner(_ s: String, open: String, close: String) -> String? {
+    guard let a = s.range(of: open) else { return nil }
+    var from = a.upperBound
+    if open.hasSuffix(" ") || !open.hasSuffix(">") {          // "<message ..." 처럼 속성이 있는 태그
+        guard let gt = s.range(of: ">", range: from..<s.endIndex) else { return nil }
+        from = gt.upperBound
+    }
+    guard let b = s.range(of: close, range: from..<s.endIndex) else { return nil }
+    return String(s[from..<b.lowerBound])
+}
+
+/// 자동 제목 중 의미 없는 기본값
+private func isGenericTitle(_ t: String) -> Bool {
+    let l = t.lowercased()
+    return l.hasPrefix("local session") || l.hasPrefix("remote session") || l.hasPrefix("new session") || l == "untitled"
+}
+
+/// 사용자 메시지에서 작업 제목으로 쓸 한 줄을 뽑음.
+/// 원격/중계 세션은 <relay><note>…</note> 나 <wake><message>…</message> 안에 실제 요청이 들어 있습니다.
+func promptTitle(_ message: [String: Any]) -> String? {
     var text: String? = nil
     if let s = message["content"] as? String {
         text = s
     } else if let arr = message["content"] as? [[String: Any]] {
         text = arr.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String
     }
-    guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, !t.hasPrefix("<") else { return nil }
-    let first = t.split(whereSeparator: \.isNewline).first.map(String.init) ?? t
-    return first.trimmingCharacters(in: .whitespaces)
+    guard var t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+    if t.hasPrefix("<") {
+        if let n = inner(t, open: "<note>", close: "</note>") { t = n }
+        else if let m = inner(t, open: "<message ", close: "</message>") { t = m }
+        else { return nil }   // 명령어 출력, 시스템 알림 등
+    }
+    t = decodeEntities(t.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression))
+    for raw in t.split(whereSeparator: \.isNewline) {
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        if let r = line.range(of: "Task:") { line = line[r.upperBound...].trimmingCharacters(in: .whitespaces) }
+        if line.count >= 2 { return line }
+    }
+    return nil
 }
 
-func scanFile(_ url: URL, mtime: Date, size: Int) -> FileScan {
-    var records: [UsageRecord] = []
-    var meta: [String: SessionMeta] = [:]
-    guard let data = try? Data(contentsOf: url) else { return FileScan(mtime: mtime, size: size, records: [], meta: [:]) }
-    // 서브에이전트 로그(<세션>/subagents/agent-*.jsonl)는 부모 세션으로 합산
-    var fallbackSession = url.deletingPathExtension().lastPathComponent
-    if url.deletingLastPathComponent().lastPathComponent == "subagents" {
-        fallbackSession = url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-    }
-    let text = String(decoding: data, as: UTF8.self)
-    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-        let hasUsage = line.contains("\"usage\"")
-        let isUser = line.contains("\"type\":\"user\"")
-        let isTitle = line.contains("\"type\":\"summary\"") || line.contains("-title\"")
-        guard hasUsage || isUser || isTitle,
-              let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+private let typeUser = Data("\"type\":\"user\"".utf8)
+private let typeTitle = Data("-title\"".utf8)
+private let usageKey = Data("\"usage\"".utf8)
+
+/// jsonl 데이터(완성된 줄들)를 읽어 scan 에 추가.
+func scanLines(_ data: Data, into scan: inout FileScan, fallbackSession: String) {
+    var lineStart = data.startIndex
+    while lineStart < data.endIndex {
+        let lineEnd = data[lineStart...].firstIndex(of: 0x0A) ?? data.endIndex
+        let line = data[lineStart..<lineEnd]
+        lineStart = lineEnd < data.endIndex ? lineEnd + 1 : data.endIndex
+        if line.isEmpty { continue }
+
+        let hasUsage = line.range(of: usageKey) != nil
+        let isTitle = !hasUsage && line.range(of: typeTitle) != nil
+        let isUser = !hasUsage && !isTitle && line.range(of: typeUser) != nil
+        guard hasUsage || isTitle || isUser else { continue }
+        // 이미 제목을 찾은 세션의 사용자 메시지(대부분 큰 tool_result)는 건너뜀
+        if isUser, let m = scan.meta[sessionIdPrefix(line) ?? fallbackSession],
+           !m.promptTitle.isEmpty, !m.cwd.isEmpty { continue }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
         let session = (obj["sessionId"] as? String) ?? fallbackSession
         let type = obj["type"] as? String ?? ""
+        var meta = scan.meta[session] ?? SessionMeta()
 
-        if let cwd = obj["cwd"] as? String, !cwd.isEmpty, (meta[session]?.cwd ?? "").isEmpty {
-            meta[session, default: SessionMeta()].cwd = cwd
+        if meta.cwd.isEmpty, let cwd = obj["cwd"] as? String { meta.cwd = cwd }
+        if type == "custom-title", let t = obj["customTitle"] as? String, !t.isEmpty {
+            meta.customTitle = t
+        } else if type == "ai-title", let t = obj["aiTitle"] as? String, !t.isEmpty, !isGenericTitle(t) {
+            meta.aiTitle = t
+        } else if type == "user", meta.promptTitle.isEmpty, (obj["isSidechain"] as? Bool) != true,
+                  let msg = obj["message"] as? [String: Any], let t = promptTitle(msg) {
+            meta.promptTitle = t
         }
-        // 직접 붙인 제목(custom-title)이 있으면 그걸 우선
-        if type.hasSuffix("-title") {
-            if let t = (obj["customTitle"] ?? obj["title"] ?? obj["aiTitle"]) as? String, !t.isEmpty {
-                meta[session, default: SessionMeta()].title = t
-            }
-            continue
-        }
-        if type == "user", (obj["isSidechain"] as? Bool) != true, (obj["isMeta"] as? Bool) != true,
-           (meta[session]?.title ?? "").isEmpty,
-           let msg = obj["message"] as? [String: Any], let t = promptText(msg) {
-            meta[session, default: SessionMeta()].title = t
-        }
+        scan.meta[session] = meta
+
         guard type == "assistant", hasUsage,
               let msg = obj["message"] as? [String: Any],
               let usage = msg["usage"] as? [String: Any],
@@ -247,12 +299,20 @@ func scanFile(_ url: URL, mtime: Date, size: Int) -> FileScan {
         func n(_ k: String) -> Int { (usage[k] as? NSNumber)?.intValue ?? 0 }
         let tokens = n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens")
         let key = "\(msg["id"] as? String ?? "")|\(obj["requestId"] as? String ?? "")"
-        records.append(UsageRecord(date: date, tokens: tokens, session: session, key: key))
+        scan.records.append(UsageRecord(date: date, tokens: tokens, session: session, key: key))
     }
-    return FileScan(mtime: mtime, size: size, records: records, meta: meta)
 }
 
-/// 파일별 캐시를 두고 바뀐 파일만 다시 읽음.
+/// 줄 안의 "sessionId":"…" 값을 JSON 파싱 없이 꺼냄 (건너뛸지 판단용).
+private let sessionKey = Data("\"sessionId\":\"".utf8)
+private func sessionIdPrefix(_ line: Data) -> String? {
+    guard let r = line.range(of: sessionKey) else { return nil }
+    let from = r.upperBound
+    guard let q = line[from...].firstIndex(of: 0x22) else { return nil }
+    return String(decoding: line[from..<q], as: UTF8.self)
+}
+
+/// 파일별 캐시: 처음엔 전체를, 이후엔 새로 덧붙은 부분만 읽음.
 final class LogStore {
     private var cache: [String: FileScan] = [:]
 
@@ -264,13 +324,28 @@ final class LogStore {
             guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { continue }
             for case let url as URL in en where url.pathExtension == "jsonl" {
                 let rv = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let m = rv?.contentModificationDate ?? .distantPast
-                let size = rv?.fileSize ?? 0
-                if m < since { continue }
+                if (rv?.contentModificationDate ?? .distantPast) < since { continue }
+                let size = UInt64(rv?.fileSize ?? 0)
                 let path = url.path
                 seenPaths.insert(path)
-                if let c = cache[path], c.mtime == m, c.size == size { continue }
-                cache[path] = scanFile(url, mtime: m, size: size)
+                var scan = cache[path] ?? FileScan()
+                if size < scan.offset { scan = FileScan() }          // 파일이 새로 쓰였으면 처음부터
+                if size == scan.offset { cache[path] = scan; continue }
+                guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? fh.close() }
+                do { try fh.seek(toOffset: scan.offset) } catch { continue }
+                let chunk = fh.readDataToEndOfFile()
+                // 마지막 줄이 아직 쓰이는 중일 수 있으니 완성된 줄까지만 처리
+                guard let lastNL = chunk.lastIndex(of: 0x0A) else { cache[path] = scan; continue }
+                let complete = chunk[chunk.startIndex...lastNL]
+                // 서브에이전트 로그(<세션>/subagents/agent-*.jsonl)는 부모 세션으로 합산
+                var fallback = url.deletingPathExtension().lastPathComponent
+                if url.deletingLastPathComponent().lastPathComponent == "subagents" {
+                    fallback = url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+                }
+                scanLines(complete, into: &scan, fallbackSession: fallback)
+                scan.offset += UInt64(complete.count)
+                cache[path] = scan
             }
         }
         cache = cache.filter { seenPaths.contains($0.key) }
@@ -286,12 +361,7 @@ final class LogStore {
                 }
                 records.append(r)
             }
-            for (s, m) in scan.meta {
-                var cur = meta[s] ?? SessionMeta()
-                if cur.title.isEmpty { cur.title = m.title }
-                if cur.cwd.isEmpty { cur.cwd = m.cwd }
-                meta[s] = cur
-            }
+            for (s, m) in scan.meta { meta[s, default: SessionMeta()].merge(m) }
         }
         return (records, meta)
     }
